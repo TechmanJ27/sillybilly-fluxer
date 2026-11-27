@@ -1,6 +1,18 @@
-import {Client, EmbedBuilder, ErrorCodes, Events, FluxerError, Message, parsePrefixCommand, User} from '@fluxerjs/core';
+import {
+    Client,
+    EmbedBuilder,
+    ErrorCodes,
+    Events,
+    FluxerError,
+    Message,
+    parsePrefixCommand,
+    User
+} from '@fluxerjs/core';
 import {disabledCache, initializeDisabledCache} from "./functions/commandCache.js";
 import {actionCommands} from "./actionCommands.js";
+import 'dotenv/config';
+import {generateMarkovstr} from "./functions/markovEngine.js";
+import {generateMarkovWeights, globalWeights} from "./functions/markovIndex.js";
 
 const PREFIX = '!';
 const BRAND_COLOR = 0x4641d9;
@@ -13,29 +25,6 @@ async function disabledCheck(message: Message, name: string) {
         }
     }
     return false;
-}
-
-function formatUptime(ms: number) {
-    const s = Math.floor(ms / 1000) % 60;
-    const m = Math.floor(ms / (1000 * 60)) % 60;
-    const h = Math.floor(ms / (1000 * 60 * 60)) % 24;
-    const d = Math.floor(ms / (1000 * 60 * 60 * 24));
-    const parts = [];
-    if (d > 0) parts.push(`${d}d`);
-    if (h > 0) parts.push(`${h}h`);
-    if (m > 0) parts.push(`${m}m`);
-    parts.push(`${s}s`);
-    return parts.join(' ');
-}
-
-async function measureApiLatency(client: Client) {
-    const start = Date.now();
-    try {
-        await client.fetchGatewayInfo();
-    } catch {
-        // Round-trip only
-    }
-    return Date.now() - start;
 }
 
 initializeDisabledCache();
@@ -106,6 +95,72 @@ for (const cmd of actionCommands) {
         }
     });
 }
+
+const activeGenerations = new Set<string>();
+
+commands.set('markovstr', {
+    description: "Generate a Markov string based on a user's messages",
+    async execute(message: Message, client: Client, args: string[]) {
+
+        if (args.length !== 1) return await message.reply("Invalid number of arguments");
+
+        const member = await message.guild?.members.fetch(args[0]!);
+        if (!member) {
+            await message.reply({
+                content: "User not found in this server.",
+            });
+            return;
+        }
+
+        const lockKey = `${message.guildId}:${member.id}`;
+        if (activeGenerations.has(lockKey)) {
+            await message.reply({
+                content: "Already generating a Markov string for that user. Please wait a moment and try again.",
+            });
+            return;
+        }
+
+        await message.reply({
+            content: `Generating Markov string... User: <@${member.id}>`,
+            allowedMentions: {parse: []},
+        });
+
+        activeGenerations.add(lockKey);
+
+        try {
+            let guildEntry = globalWeights.get(message.guildId!);
+            if (!guildEntry) {
+                guildEntry = new Map();
+                globalWeights.set(message.guildId!, guildEntry);
+            }
+
+            const userEntry = guildEntry.get(member.id);
+            const now = Math.floor(Date.now() / 1000);
+
+            if (!userEntry || now - userEntry.dateTime > 86400) {
+                await generateMarkovWeights(member);
+            }
+
+            const text = generateMarkovstr(message.guildId!, member.id).slice(0, 2000);
+            if (!text) {
+                await message.reply({
+                    content: "I couldn't find any messages from that user to learn from.",
+                });
+                return;
+            }
+
+            await message.reply({
+                content: text,
+                allowedMentions: {parse: []},
+            });
+        } catch (err) {
+            console.error(err);
+            await message.reply({content: "Something went wrong",}).catch(() => {});
+        } finally {
+            activeGenerations.delete(lockKey);
+        }
+    }
+});
 
 const token = process.env.FLUXER_BOT_TOKEN;
 if (!token) {
